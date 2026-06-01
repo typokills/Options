@@ -14,6 +14,12 @@ Purpose:
 
 Disclaimer:
     This tool is for research and education only. It is not investment advice.
+
+TODO:
+    - Check how Bloomberg calculates listed option delta and align assumptions where useful.
+    - Validate delta-adjusted hedge sizing against broker/platform analytics.
+    - Add explicit handling for American exercise and discrete dividends if needed.
+    - Add exportable hedge summary for selected option and sizing assumptions.
 """
 
 from __future__ import annotations
@@ -201,6 +207,79 @@ def clean_option_chain(
     return df.sort_values("strike").reset_index(drop=True)
 
 
+def get_option_filter_diagnostics(
+    raw: pd.DataFrame,
+    remove_zero_bid_ask: bool,
+    max_bid_ask_pct: Optional[float],
+    min_open_interest: int,
+    min_volume: int,
+) -> pd.DataFrame:
+    """Return row counts after each option-chain cleaning step."""
+    diagnostics: list[dict[str, object]] = []
+
+    def add_step(step: str, rows: int) -> None:
+        diagnostics.append({"Filter step": step, "Rows remaining": rows})
+
+    df = raw.copy()
+    add_step("Raw option chain", len(df))
+
+    needed = ["strike", "bid", "ask", "impliedVolatility"]
+    for col in needed:
+        if col not in df.columns:
+            df[col] = np.nan
+
+    numeric_cols = [
+        "strike",
+        "bid",
+        "ask",
+        "lastPrice",
+        "impliedVolatility",
+        "volume",
+        "openInterest",
+    ]
+    for col in numeric_cols:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = df.dropna(subset=["strike", "impliedVolatility"])
+    df = df[df["impliedVolatility"] > 0]
+    add_step("Valid strike and IV", len(df))
+
+    if remove_zero_bid_ask:
+        df = df[(df["bid"] > 0) & (df["ask"] > 0)]
+        add_step("Positive bid and ask", len(df))
+
+    df["mid"] = np.where(
+        (df["bid"] > 0) & (df["ask"] > 0),
+        (df["bid"] + df["ask"]) / 2.0,
+        df.get("lastPrice", np.nan),
+    )
+    df = df.dropna(subset=["mid"])
+    df = df[df["mid"] > 0]
+    add_step("Positive mid price", len(df))
+
+    df["bid_ask_spread"] = df["ask"] - df["bid"]
+    df["bid_ask_spread_pct"] = np.where(
+        df["mid"] > 0,
+        df["bid_ask_spread"] / df["mid"],
+        np.nan,
+    )
+
+    if "openInterest" in df.columns:
+        df = df[df["openInterest"].fillna(0) >= min_open_interest]
+        add_step(f"Open interest >= {min_open_interest}", len(df))
+
+    if "volume" in df.columns:
+        df = df[df["volume"].fillna(0) >= min_volume]
+        add_step(f"Volume >= {min_volume}", len(df))
+
+    if max_bid_ask_pct is not None:
+        df = df[df["bid_ask_spread_pct"].fillna(np.inf) <= max_bid_ask_pct]
+        add_step(f"Bid-ask spread <= {max_bid_ask_pct:.0%} of mid", len(df))
+
+    return pd.DataFrame(diagnostics)
+
+
 def fit_iv_curve(
     df: pd.DataFrame,
     smoothing: float = 0.002,
@@ -256,10 +335,17 @@ def calculate_cost_metrics(
     contracts: int,
     portfolio_notional: float,
     hedge_pct: float,
+    delta_adjusted_notional_per_contract: Optional[float],
+    option_delta: Optional[float],
 ) -> dict[str, float]:
     """Calculate option premium and hedge cost metrics."""
     total_premium = selected_mid * CONTRACT_MULTIPLIER * contracts
     amount_hedged = portfolio_notional * hedge_pct
+    actual_hedged_notional = (
+        contracts * delta_adjusted_notional_per_contract
+        if delta_adjusted_notional_per_contract is not None
+        else np.nan
+    )
 
     cost_bps_total_notional = (
         total_premium / portfolio_notional * 10_000 if portfolio_notional > 0 else np.nan
@@ -272,10 +358,103 @@ def calculate_cost_metrics(
         "selected_mid": selected_mid,
         "total_premium": total_premium,
         "amount_hedged": amount_hedged,
+        "option_delta": option_delta,
+        "delta_adjusted_notional_per_contract": delta_adjusted_notional_per_contract,
+        "actual_hedged_notional": actual_hedged_notional,
+        "actual_hedge_pct": (
+            actual_hedged_notional / portfolio_notional
+            if portfolio_notional > 0 and np.isfinite(actual_hedged_notional)
+            else np.nan
+        ),
         "cost_bps_total_notional": cost_bps_total_notional,
         "cost_pct_hedged_amount": cost_pct_hedged_amount,
-        "approx_notional_protected": contracts * CONTRACT_MULTIPLIER * selected_mid,
+        "approx_notional_protected": actual_hedged_notional,
     }
+
+
+def normal_cdf(value: float) -> float:
+    """Calculate the standard normal CDF."""
+    return 0.5 * (1.0 + math.erf(value / math.sqrt(2.0)))
+
+
+def black_scholes_delta(
+    spot: float,
+    strike: float,
+    dte: int,
+    implied_volatility: float,
+    risk_free_rate: float,
+    dividend_yield: float,
+    option_type: Literal["calls", "puts"],
+) -> Optional[float]:
+    """Calculate Black-Scholes delta from option-chain IV."""
+    if (
+        spot <= 0
+        or strike <= 0
+        or dte <= 0
+        or implied_volatility <= 0
+        or not np.isfinite(implied_volatility)
+    ):
+        return None
+
+    time_to_expiry = dte / 365.0
+    d1 = (
+        math.log(spot / strike)
+        + (risk_free_rate - dividend_yield + 0.5 * implied_volatility ** 2) * time_to_expiry
+    ) / (implied_volatility * math.sqrt(time_to_expiry))
+    carry_discount = math.exp(-dividend_yield * time_to_expiry)
+
+    if option_type == "calls":
+        return carry_discount * normal_cdf(d1)
+
+    return carry_discount * (normal_cdf(d1) - 1.0)
+
+
+def calculate_delta_adjusted_notional_per_contract(
+    option_delta: Optional[float],
+    spot: float,
+) -> Optional[float]:
+    """Calculate absolute delta-adjusted notional per listed option contract."""
+    if option_delta is None or not np.isfinite(option_delta) or spot <= 0:
+        return None
+
+    return abs(option_delta) * spot * CONTRACT_MULTIPLIER
+
+
+def calculate_contracts_for_delta_hedge(
+    portfolio_notional: float,
+    hedge_pct: float,
+    delta_adjusted_notional_per_contract: Optional[float],
+) -> int:
+    """Calculate contracts needed to meet a delta-adjusted hedge target."""
+    target_notional = portfolio_notional * hedge_pct
+    if (
+        target_notional <= 0
+        or delta_adjusted_notional_per_contract is None
+        or delta_adjusted_notional_per_contract <= 0
+    ):
+        return 0
+
+    return int(math.ceil(target_notional / delta_adjusted_notional_per_contract))
+
+
+def format_optional_number(value: Optional[float], fmt: str) -> str:
+    """Format a number or show N/A when unavailable."""
+    if value is None or not np.isfinite(value):
+        return "N/A"
+    return format(value, fmt)
+
+
+def parse_portfolio_notional(value: str) -> Optional[float]:
+    """Parse a comma-formatted portfolio notional input."""
+    try:
+        parsed = float(value.replace(",", "").strip())
+    except ValueError:
+        return None
+
+    if not np.isfinite(parsed) or parsed <= 0:
+        return None
+
+    return parsed
 
 
 def option_payoff_at_expiry(
@@ -297,9 +476,9 @@ def hedge_effectiveness_simulation(
     contracts: int,
     portfolio_notional: float,
     hedge_pct_target: float,
-    move_min: float = -0.30,
-    move_max: float = 0.30,
-    n: int = 121,
+    move_min: float = -0.40,
+    move_max: float = 0.40,
+    n: int = 161,
 ) -> pd.DataFrame:
     """
     Simulate payoff and effective hedge percentage across underlying price moves.
@@ -360,7 +539,12 @@ def hedge_effectiveness_simulation(
 # Plotting
 # --------------------------------------------------------------------------------------
 
-def plot_iv_curve(df: pd.DataFrame, selected_strike: float, cheap_threshold: float) -> go.Figure:
+def plot_iv_curve(
+    df: pd.DataFrame,
+    selected_strike: float,
+    spot: float,
+    cheap_threshold: float,
+) -> go.Figure:
     """Plot actual IV dots and fitted IV curve."""
     fig = go.Figure()
 
@@ -369,6 +553,23 @@ def plot_iv_curve(df: pd.DataFrame, selected_strike: float, cheap_threshold: flo
         return fig
 
     plot_df = df.sort_values("strike").copy()
+
+    if "openInterest" in plot_df.columns and plot_df["openInterest"].notna().any():
+        oi = plot_df["openInterest"].fillna(0)
+        if (oi > 0).any():
+            fig.add_trace(
+                go.Bar(
+                    x=plot_df["strike"],
+                    y=oi,
+                    name="Open interest",
+                    marker_color="rgba(107, 114, 128, 0.22)",
+                    hovertemplate=(
+                        "Strike: %{x:.2f}<br>"
+                        "Open interest: %{y:,.0f}<extra></extra>"
+                    ),
+                    yaxis="y2",
+                )
+            )
 
     # Classify residuals.
     plot_df["iv_label"] = "Near fitted curve"
@@ -422,24 +623,63 @@ def plot_iv_curve(df: pd.DataFrame, selected_strike: float, cheap_threshold: flo
     fig.add_vline(
         x=selected_strike,
         line_dash="dash",
+        line_color="#2563EB",
         annotation_text="Selected strike",
         annotation_position="top",
     )
+    fig.add_vline(
+        x=spot,
+        line_dash="dot",
+        line_color="red",
+        annotation_text="Spot",
+        annotation_position="bottom",
+    )
+
+    strikes = plot_df["strike"].dropna().to_numpy(dtype=float)
+    tick_count = min(12, len(strikes))
+    if tick_count > 0:
+        tick_idx = np.linspace(0, len(strikes) - 1, tick_count, dtype=int)
+        tick_vals = np.unique(strikes[tick_idx])
+        tick_text = [f"{strike:,.0f}<br>{strike / spot:.1%}" for strike in tick_vals]
+    else:
+        tick_vals = None
+        tick_text = None
 
     fig.update_layout(
         title="Implied Volatility Smile / Skew",
-        xaxis_title="Strike price",
-        yaxis_title="Implied volatility",
-        yaxis_tickformat=".1%",
+        xaxis=dict(
+            title="Strike price<br>Moneyness",
+            tickmode="array" if tick_vals is not None else "auto",
+            tickvals=tick_vals,
+            ticktext=tick_text,
+        ),
+        yaxis=dict(
+            title="Implied volatility",
+            tickformat=".1%",
+        ),
+        yaxis2=dict(
+            title="Open interest",
+            overlaying="y",
+            side="right",
+            showgrid=False,
+            rangemode="tozero",
+        ),
         legend_title_text="IV classification",
         hovermode="closest",
         height=600,
+        bargap=0.05,
     )
 
     return fig
 
 
-def plot_hedge_effectiveness(sim: pd.DataFrame, option_type: str) -> go.Figure:
+def plot_hedge_effectiveness(
+    sim: pd.DataFrame,
+    option_type: str,
+    hedge_pct_target: Optional[float] = None,
+    target_marker_moves: Optional[np.ndarray] = None,
+    selected_target_move: Optional[float] = None,
+) -> go.Figure:
     """Plot hedge payoff and effective hedge percentage versus underlying price move."""
     fig = go.Figure()
 
@@ -487,6 +727,48 @@ def plot_hedge_effectiveness(sim: pd.DataFrame, option_type: str) -> go.Figure:
         )
     )
 
+    if hedge_pct_target is not None:
+        if target_marker_moves is None:
+            target_marker_moves = (
+                np.array([-0.40, -0.30, -0.20, -0.10])
+                if option_type == "puts"
+                else np.array([0.10, 0.20, 0.30, 0.40])
+            )
+        fig.add_trace(
+            go.Scatter(
+                x=sim["underlying_move_pct"],
+                y=np.full(len(sim), hedge_pct_target),
+                mode="lines",
+                name="Hedge percentage target",
+                line=dict(dash="dash", color="#4B5563"),
+                hovertemplate="Move: %{x:.1%}<br>Hedge target: %{y:.1%}<extra></extra>",
+                yaxis="y2",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=target_marker_moves,
+                y=np.full(len(target_marker_moves), hedge_pct_target),
+                mode="markers",
+                name="Target markers",
+                marker=dict(symbol="triangle-down", size=9, color="#4B5563"),
+                hovertemplate="Move: %{x:.0%}<br>Hedge target: %{y:.1%}<extra></extra>",
+                yaxis="y2",
+            )
+        )
+        if selected_target_move is not None:
+            fig.add_trace(
+                go.Scatter(
+                    x=[selected_target_move],
+                    y=[hedge_pct_target],
+                    mode="markers",
+                    name="Selected target move",
+                    marker=dict(symbol="diamond", size=12, color="red"),
+                    hovertemplate="Move: %{x:.0%}<br>Hedge target: %{y:.1%}<extra></extra>",
+                    yaxis="y2",
+                )
+            )
+
     fig.add_hline(y=0, line_dash="dot")
     fig.add_vline(x=0, line_dash="dot")
 
@@ -514,6 +796,164 @@ def plot_hedge_effectiveness(sim: pd.DataFrame, option_type: str) -> go.Figure:
     return fig
 
 
+def calculate_multileg_payoff(
+    legs: pd.DataFrame,
+    spot: float,
+    move_min: float = -0.40,
+    move_max: float = 0.40,
+    n: int = 161,
+) -> pd.DataFrame:
+    """Calculate total expiry payoff for an editable multi-leg option structure."""
+    moves = np.linspace(move_min, move_max, n)
+    terminal_prices = spot * (1.0 + moves)
+    total_payoff = np.zeros_like(terminal_prices, dtype=float)
+
+    for _, leg in legs.iterrows():
+        side_multiplier = 1.0 if leg["side"] == "Long" else -1.0
+        intrinsic = option_payoff_at_expiry(
+            terminal_prices,
+            float(leg["strike"]),
+            leg["option_type"],
+        )
+        leg_payoff = (
+            side_multiplier
+            * (intrinsic - float(leg["premium"]))
+            * CONTRACT_MULTIPLIER
+            * int(leg["contracts"])
+        )
+        total_payoff += leg_payoff
+
+    return pd.DataFrame(
+        {
+            "underlying_move_pct": moves,
+            "terminal_price": terminal_prices,
+            "total_payoff": total_payoff,
+        }
+    )
+
+
+def calculate_multileg_total_premium(legs: pd.DataFrame) -> float:
+    """Calculate net premium outlay for included option legs."""
+    total_premium = 0.0
+    for _, leg in legs.iterrows():
+        side_multiplier = 1.0 if leg["side"] == "Long" else -1.0
+        total_premium += (
+            side_multiplier
+            * float(leg["premium"])
+            * CONTRACT_MULTIPLIER
+            * int(leg["contracts"])
+        )
+
+    return total_premium
+
+
+def plot_multileg_payoff(payoff: pd.DataFrame) -> go.Figure:
+    """Plot total payoff for the included option legs."""
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=payoff["underlying_move_pct"],
+            y=payoff["total_payoff"],
+            mode="lines",
+            name="Total payoff",
+            hovertemplate=(
+                "Move: %{x:.1%}<br>"
+                "Terminal price: %{customdata:,.2f}<br>"
+                "Total payoff: $%{y:,.0f}<extra></extra>"
+            ),
+            customdata=payoff["terminal_price"],
+        )
+    )
+    fig.add_hline(y=0, line_dash="dot")
+    fig.add_vline(x=0, line_dash="dot")
+    fig.update_layout(
+        title="Dynamic Multi-Leg Payoff at Expiry",
+        xaxis=dict(title="Underlying price move", tickformat=".0%"),
+        yaxis=dict(title="Total payoff", tickprefix="$", separatethousands=True),
+        hovermode="x unified",
+        height=520,
+    )
+    return fig
+
+
+def render_payoff_legs_editor(
+    selected: SelectedOption,
+    contracts: int,
+    expiry: str,
+) -> pd.DataFrame:
+    """Render editable payoff legs and return valid included rows."""
+    base_rows = [
+        {
+            "Include": True,
+            "side": "Long",
+            "option_type": selected.option_type,
+            "strike": selected.strike,
+            "contracts": contracts,
+            "premium": selected.mid,
+        }
+    ]
+    base_rows.extend(
+        {
+            "Include": False,
+            "side": "Long",
+            "option_type": selected.option_type,
+            "strike": np.nan,
+            "contracts": 0,
+            "premium": np.nan,
+        }
+        for _ in range(4)
+    )
+
+    edited = st.data_editor(
+        pd.DataFrame(base_rows),
+        width="stretch",
+        hide_index=True,
+        num_rows="dynamic",
+        column_config={
+            "Include": st.column_config.CheckboxColumn("Include"),
+            "side": st.column_config.SelectboxColumn(
+                "Side",
+                options=["Long", "Short"],
+                required=True,
+            ),
+            "option_type": st.column_config.SelectboxColumn(
+                "Option type",
+                options=["puts", "calls"],
+                required=True,
+            ),
+            "strike": st.column_config.NumberColumn("Strike", format="%.2f"),
+            "contracts": st.column_config.NumberColumn(
+                "Contracts",
+                min_value=0,
+                step=1,
+                format="%d",
+            ),
+            "premium": st.column_config.NumberColumn(
+                "Premium",
+                min_value=0.0,
+                step=0.01,
+                format="%.2f",
+            ),
+        },
+        key=f"payoff_legs_{expiry}_{selected.option_type}_{selected.strike}_{contracts}",
+    )
+
+    included = edited[edited["Include"]].copy()
+    required_cols = ["side", "option_type", "strike", "contracts", "premium"]
+    valid_mask = included[required_cols].notna().all(axis=1)
+    valid_mask &= included["contracts"] > 0
+    valid_mask &= included["premium"] >= 0
+    invalid_count = len(included) - int(valid_mask.sum())
+    if invalid_count:
+        st.warning(
+            f"{invalid_count} included payoff leg has incomplete or invalid data. "
+            "Included legs require strike, premium, and contracts greater than 0. "
+            "Invalid leg values are treated as N/A and excluded from the payoff chart."
+        )
+
+    return included[valid_mask].reset_index(drop=True)
+
+
 # --------------------------------------------------------------------------------------
 # Streamlit UI
 # --------------------------------------------------------------------------------------
@@ -539,47 +979,75 @@ def render_sidebar() -> dict:
     ticker = st.sidebar.text_input("Ticker", value=DEFAULT_TICKER).upper().strip()
     option_type = st.sidebar.radio("Option type", ["puts", "calls"], horizontal=True)
 
-    portfolio_notional = st.sidebar.number_input(
+    portfolio_notional_text = st.sidebar.text_input(
         "Portfolio notional amount",
-        min_value=1_000.0,
-        value=1_000_000.0,
-        step=50_000.0,
-        format="%.2f",
+        value=f"{1_000_000:,.2f}",
     )
+    portfolio_notional = parse_portfolio_notional(portfolio_notional_text)
+    if portfolio_notional is None:
+        st.sidebar.error("Portfolio notional amount must be a positive number.")
 
-    contracts = st.sidebar.number_input(
-        "Number of option contracts",
-        min_value=1,
-        value=10,
+    expiry, dte = choose_expiry(ticker) if ticker else (None, None)
+
+    hedge_key = "hedge_pct_target_input"
+    target_move_options = list(range(20, -21, -5))
+    default_target_move = -5 if option_type == "puts" else 5
+    toggle_key = "target_move_pct_toggle"
+    input_key = "target_move_pct_input"
+    option_type_key = "target_move_option_type"
+    option_type_changed = st.session_state.get(option_type_key) != option_type
+    if option_type_changed:
+        st.session_state[option_type_key] = option_type
+        st.session_state[toggle_key] = default_target_move
+        st.session_state[input_key] = default_target_move
+        st.session_state[hedge_key] = abs(default_target_move)
+    elif toggle_key not in st.session_state:
+        st.session_state[toggle_key] = default_target_move
+    if input_key not in st.session_state:
+        st.session_state[input_key] = default_target_move
+    if hedge_key not in st.session_state:
+        st.session_state[hedge_key] = abs(st.session_state[input_key])
+
+    hedge_pct_input = st.sidebar.slider(
+        "Delta-adjusted hedge exposure target",
+        min_value=0,
+        max_value=100,
         step=1,
+        format="%d%%",
+        key=hedge_key,
     )
+    hedge_pct = hedge_pct_input / 100.0
 
-    hedge_pct = st.sidebar.slider(
-        "Hedge percentage target",
-        min_value=0.0,
-        max_value=1.0,
-        value=0.25,
-        step=0.01,
-        format="%.0f%%",
-    )
+    def sync_target_move_from_toggle() -> None:
+        selected_move = st.session_state[toggle_key]
+        st.session_state[input_key] = selected_move
+        st.session_state[hedge_key] = abs(selected_move)
 
-    risk_free_rate = st.sidebar.number_input(
-        "Risk-free rate",
-        min_value=-0.05,
-        max_value=0.25,
-        value=0.04,
-        step=0.0025,
-        format="%.4f",
-    )
+    def sync_target_move_from_input() -> None:
+        rounded = int(round(st.session_state[input_key] / 5.0) * 5)
+        rounded = min(20, max(-20, rounded))
+        st.session_state[input_key] = rounded
+        st.session_state[toggle_key] = rounded
+        st.session_state[hedge_key] = abs(rounded)
 
-    dividend_yield = st.sidebar.number_input(
-        "Dividend yield",
-        min_value=0.0,
-        max_value=0.25,
-        value=0.00,
-        step=0.0025,
-        format="%.4f",
+    st.sidebar.segmented_control(
+        "Target move marker / hedge % quick set",
+        target_move_options,
+        format_func=lambda value: f"{value:+d}%",
+        key=toggle_key,
+        on_change=sync_target_move_from_toggle,
     )
+    st.sidebar.number_input(
+        "Target move marker keyboard input (%)",
+        min_value=-20,
+        max_value=20,
+        step=5,
+        key=input_key,
+        on_change=sync_target_move_from_input,
+    )
+    target_marker_move_pct = st.session_state[input_key] / 100.0
+    strike_selector_container = st.sidebar.container()
+    rate_inputs_container = st.sidebar.container()
 
     st.sidebar.divider()
     st.sidebar.subheader("Liquidity and fitting filters")
@@ -624,17 +1092,19 @@ def render_sidebar() -> dict:
         max_value=0.100,
         value=0.020,
         step=0.005,
-        format="%.1% IV",
+        format="%.3f IV",
     )
 
     return {
         "ticker": ticker,
         "option_type": option_type,
+        "expiry": expiry,
+        "dte": dte,
+        "strike_selector_container": strike_selector_container,
+        "rate_inputs_container": rate_inputs_container,
         "portfolio_notional": portfolio_notional,
-        "contracts": int(contracts),
         "hedge_pct": hedge_pct,
-        "risk_free_rate": risk_free_rate,
-        "dividend_yield": dividend_yield,
+        "target_marker_move_pct": target_marker_move_pct,
         "remove_zero_bid_ask": remove_zero_bid_ask,
         "max_bid_ask_pct": max_bid_ask_pct,
         "min_open_interest": int(min_open_interest),
@@ -660,14 +1130,26 @@ def choose_expiry(ticker: str) -> Tuple[Optional[str], Optional[int]]:
     labels = [f"{exp} | {dte_map[exp]} DTE" for exp in expiries]
     label_to_expiry = dict(zip(labels, expiries))
 
-    selected_label = st.sidebar.selectbox("Expiry / DTE", labels, index=0)
-    expiry = label_to_expiry[selected_label]
-    dte = dte_map[expiry]
+    quick_dte = st.sidebar.radio(
+        "Quick DTE",
+        ["Manual", "1M", "3M", "6M"],
+        horizontal=True,
+    )
+    target_dte_map = {"1M": 30, "3M": 90, "6M": 180}
+    if quick_dte in target_dte_map:
+        target_dte = target_dte_map[quick_dte]
+        expiry = min(expiries, key=lambda exp: abs(dte_map[exp] - target_dte))
+        dte = dte_map[expiry]
+        st.sidebar.caption(f"Using closest listed expiry: {expiry} | {dte} DTE")
+        return expiry, dte
+    else:
+        selected_label = st.sidebar.selectbox("Expiry / DTE", labels, index=0)
+        expiry = label_to_expiry[selected_label]
+        dte = dte_map[expiry]
+        return expiry, dte
 
-    return expiry, dte
 
-
-def choose_strike(df: pd.DataFrame, spot: float) -> Optional[float]:
+def choose_strike(df: pd.DataFrame, spot: float, container=None) -> Optional[float]:
     """Render chosen strike selector."""
     if df.empty:
         return None
@@ -676,15 +1158,157 @@ def choose_strike(df: pd.DataFrame, spot: float) -> Optional[float]:
     if not strikes:
         return None
 
-    atm_idx = int(np.argmin(np.abs(np.array(strikes) - spot)))
-    selected_strike = st.sidebar.selectbox(
+    strike_values = np.array(strikes, dtype=float)
+    ui = container if container is not None else st.sidebar
+    quick_moneyness = ui.segmented_control(
+        "Quick strike moneyness",
+        list(range(10, -11, -1)),
+        default=0,
+        format_func=lambda value: f"{value:+d}%",
+    )
+    target_strike = spot * (1.0 + quick_moneyness / 100.0)
+    strike_idx = int(np.argmin(np.abs(strike_values - target_strike)))
+    strike_key = "chosen_option_strike"
+    quick_key = "chosen_option_strike_quick_moneyness"
+    if (
+        st.session_state.get(quick_key) != quick_moneyness
+        or st.session_state.get(strike_key) not in strikes
+    ):
+        st.session_state[strike_key] = strikes[strike_idx]
+        st.session_state[quick_key] = quick_moneyness
+
+    selected_strike = ui.selectbox(
         "Chosen option strike",
         strikes,
-        index=atm_idx,
-        format_func=lambda x: f"{x:.2f}",
+        index=strike_idx,
+        format_func=lambda x: f"{x:,.2f} ({x / spot:.1%})",
+        key=strike_key,
     )
 
     return float(selected_strike)
+
+
+def render_rate_inputs(container=None) -> Tuple[float, float]:
+    """Render rate inputs after strike selection."""
+    ui = container if container is not None else st.sidebar
+    risk_free_rate = ui.number_input(
+        "Risk-free rate",
+        min_value=-0.05,
+        max_value=0.25,
+        value=0.04,
+        step=0.0025,
+        format="%.4f",
+    )
+
+    dividend_yield = ui.number_input(
+        "Dividend yield",
+        min_value=0.0,
+        max_value=0.25,
+        value=0.00,
+        step=0.0025,
+        format="%.4f",
+    )
+
+    return risk_free_rate, dividend_yield
+
+
+def selected_option_from_row(row: pd.Series, option_type: str) -> SelectedOption:
+    """Build a selected option object from an option-chain row."""
+    return SelectedOption(
+        strike=float(row["strike"]),
+        option_type=option_type,
+        mid=float(row["mid"]),
+        bid=float(row.get("bid", np.nan)),
+        ask=float(row.get("ask", np.nan)),
+        implied_volatility=float(row.get("impliedVolatility", np.nan)),
+        fitted_iv=(
+            float(row["fitted_iv"])
+            if pd.notna(row.get("fitted_iv", np.nan))
+            else None
+        ),
+        iv_residual=(
+            float(row["iv_residual"])
+            if pd.notna(row.get("iv_residual", np.nan))
+            else None
+        ),
+        volume=(
+            float(row["volume"])
+            if pd.notna(row.get("volume", np.nan))
+            else None
+        ),
+        open_interest=(
+            float(row["openInterest"])
+            if pd.notna(row.get("openInterest", np.nan))
+            else None
+        ),
+    )
+
+
+def render_hedge_option_selector(
+    df: pd.DataFrame,
+    default_strike: float,
+) -> pd.Series:
+    """Display an editable option-chain selector and return the checked row."""
+    table = df.reset_index(drop=True).copy()
+    default_idx = int(np.argmin(np.abs(table["strike"].to_numpy(dtype=float) - default_strike)))
+    table.insert(0, "Select", False)
+
+    cols = [
+        "Select",
+        "contractSymbol",
+        "strike",
+        "mid",
+        "bid",
+        "ask",
+        "bid_ask_spread_pct",
+        "impliedVolatility",
+        "fitted_iv",
+        "iv_residual",
+        "volume",
+        "openInterest",
+        "moneyness",
+    ]
+    cols = [col for col in cols if col in table.columns]
+    display = table[cols].copy()
+
+    pct_display_cols = [
+        "bid_ask_spread_pct",
+        "impliedVolatility",
+        "fitted_iv",
+        "iv_residual",
+    ]
+    pct_display_cols = [col for col in pct_display_cols if col in display.columns]
+    display[pct_display_cols] = display[pct_display_cols] * 100.0
+
+    edited = st.data_editor(
+        display,
+        width="stretch",
+        hide_index=True,
+        disabled=[col for col in display.columns if col != "Select"],
+        column_config={
+            "Select": st.column_config.CheckboxColumn("Select"),
+            "strike": st.column_config.NumberColumn("Strike", format="%.2f"),
+            "mid": st.column_config.NumberColumn("Mid", format="%.2f"),
+            "bid": st.column_config.NumberColumn("Bid", format="%.2f"),
+            "ask": st.column_config.NumberColumn("Ask", format="%.2f"),
+            "bid_ask_spread_pct": st.column_config.NumberColumn("Bid-ask % mid", format="%.1f%%"),
+            "impliedVolatility": st.column_config.NumberColumn("Actual IV", format="%.2f%%"),
+            "fitted_iv": st.column_config.NumberColumn("Fitted IV", format="%.2f%%"),
+            "iv_residual": st.column_config.NumberColumn("Actual - fitted IV", format="%.2f%%"),
+            "moneyness": st.column_config.NumberColumn("Moneyness", format="%.3f"),
+        },
+        key="hedge_option_selector",
+    )
+
+    selected_positions = edited.index[edited["Select"]].tolist()
+    if not selected_positions:
+        st.info("No option selected in the table. Using the sidebar strike selection.")
+        return table.iloc[default_idx]
+
+    if len(selected_positions) > 1:
+        st.info("Multiple options selected. Using the first checked row.")
+
+    return table.iloc[int(selected_positions[0])]
 
 
 def render_summary_metrics(
@@ -696,6 +1320,21 @@ def render_summary_metrics(
     contracts: int,
 ) -> None:
     """Display headline dashboard metrics."""
+    actual_hedged = costs["actual_hedged_notional"]
+    actual_hedged_text = (
+        f"${actual_hedged:,.0f}" if np.isfinite(actual_hedged) else "N/A"
+    )
+    actual_hedge_pct = costs["actual_hedge_pct"]
+    actual_hedge_pct_text = (
+        f"{actual_hedge_pct:.2%}" if np.isfinite(actual_hedge_pct) else "N/A"
+    )
+    option_delta = costs["option_delta"]
+    option_delta_text = (
+        f"{option_delta:.3f}"
+        if option_delta is not None and np.isfinite(option_delta)
+        else "N/A"
+    )
+
     col1, col2, col3, col4 = st.columns(4)
 
     col1.metric("Spot price", f"{spot:,.2f}")
@@ -708,11 +1347,14 @@ def render_summary_metrics(
     col3.metric("Total premium", f"${costs['total_premium']:,.0f}")
 
     col4.metric("Cost in bps of notional", f"{costs['cost_bps_total_notional']:,.1f} bps")
-    col4.metric("Cost as % of hedged amount", f"{costs['cost_pct_hedged_amount']:.2%}")
 
     st.info(
         f"Approximate option premium outlay: **${costs['total_premium']:,.0f}**. "
-        f"Amount hedged based on target: **${costs['amount_hedged']:,.0f}**. "
+        f"Delta-adjusted hedge target: **${costs['amount_hedged']:,.0f}**. "
+        f"Auto-calculated contracts cover about "
+        f"**{actual_hedged_text}** delta-adjusted notional "
+        f"(**{actual_hedge_pct_text}** of portfolio notional). "
+        f"Selected option delta: **{option_delta_text}**. "
         f"Reference contract multiplier: **{CONTRACT_MULTIPLIER}**."
     )
 
@@ -725,11 +1367,13 @@ def render_mispricing_table(df: pd.DataFrame) -> None:
 
     table = df.copy()
     table["option_buying_candidate"] = table["iv_residual"] < 0
+    table["premium_per_contract"] = table["mid"] * CONTRACT_MULTIPLIER
 
     cols = [
         "contractSymbol",
         "strike",
         "mid",
+        "premium_per_contract",
         "bid",
         "ask",
         "bid_ask_spread_pct",
@@ -744,6 +1388,14 @@ def render_mispricing_table(df: pd.DataFrame) -> None:
     cols = [c for c in cols if c in table.columns]
 
     table = table[cols].sort_values("iv_residual", ascending=True).reset_index(drop=True)
+    pct_display_cols = [
+        "bid_ask_spread_pct",
+        "impliedVolatility",
+        "fitted_iv",
+        "iv_residual",
+    ]
+    pct_display_cols = [col for col in pct_display_cols if col in table.columns]
+    table[pct_display_cols] = table[pct_display_cols] * 100.0
 
     st.subheader("IV Mispricing Ranking")
     st.caption(
@@ -753,17 +1405,20 @@ def render_mispricing_table(df: pd.DataFrame) -> None:
 
     st.dataframe(
         table,
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         column_config={
             "strike": st.column_config.NumberColumn("Strike", format="%.2f"),
             "mid": st.column_config.NumberColumn("Mid", format="%.2f"),
+            "premium_per_contract": st.column_config.NumberColumn(
+                "Premium / contract", format="$%.0f"
+            ),
             "bid": st.column_config.NumberColumn("Bid", format="%.2f"),
             "ask": st.column_config.NumberColumn("Ask", format="%.2f"),
-            "bid_ask_spread_pct": st.column_config.NumberColumn("Bid-ask % mid", format="%.1%"),
-            "impliedVolatility": st.column_config.NumberColumn("Actual IV", format="%.2%"),
-            "fitted_iv": st.column_config.NumberColumn("Fitted IV", format="%.2%"),
-            "iv_residual": st.column_config.NumberColumn("Actual - fitted IV", format="%.2%"),
+            "bid_ask_spread_pct": st.column_config.NumberColumn("Bid-ask % mid", format="%.1f%%"),
+            "impliedVolatility": st.column_config.NumberColumn("Actual IV", format="%.2f%%"),
+            "fitted_iv": st.column_config.NumberColumn("Fitted IV", format="%.2f%%"),
+            "iv_residual": st.column_config.NumberColumn("Actual - fitted IV", format="%.2f%%"),
             "moneyness": st.column_config.NumberColumn("Moneyness", format="%.3f"),
             "option_buying_candidate": st.column_config.CheckboxColumn("Cheap IV vs fit"),
         },
@@ -780,7 +1435,12 @@ def main() -> None:
         st.warning("Enter a valid ticker.")
         return
 
-    expiry, dte = choose_expiry(ticker)
+    if inputs["portfolio_notional"] is None:
+        st.error("Enter a valid portfolio notional amount.")
+        return
+
+    expiry = inputs["expiry"]
+    dte = inputs["dte"]
     if expiry is None or dte is None:
         return
 
@@ -806,55 +1466,70 @@ def main() -> None:
             "No options remain after cleaning and liquidity filters. "
             "Relax filters or choose another expiry."
         )
+        diagnostics = get_option_filter_diagnostics(
+            raw_chain,
+            remove_zero_bid_ask=inputs["remove_zero_bid_ask"],
+            max_bid_ask_pct=inputs["max_bid_ask_pct"],
+            min_open_interest=inputs["min_open_interest"],
+            min_volume=inputs["min_volume"],
+        )
+        st.write("Filter diagnostics:")
+        st.dataframe(diagnostics, width="stretch", hide_index=True)
+        st.info(
+            "Try lowering minimum open interest/volume, increasing maximum bid-ask spread, "
+            "unchecking zero bid/ask removal, or selecting a more liquid expiry."
+        )
         st.write("Raw chain preview:")
-        st.dataframe(raw_chain.head(50), use_container_width=True)
+        st.dataframe(raw_chain.head(50), width="stretch")
         return
 
     fitted_chain = fit_iv_curve(clean_chain, smoothing=inputs["smoothing"])
 
-    selected_strike = choose_strike(fitted_chain, spot)
+    selected_strike = choose_strike(
+        fitted_chain,
+        spot,
+        container=inputs["strike_selector_container"],
+    )
     if selected_strike is None:
         st.warning("No strikes available after cleaning.")
         return
+    inputs["risk_free_rate"], inputs["dividend_yield"] = render_rate_inputs(
+        container=inputs["rate_inputs_container"],
+    )
 
     selected_row = fitted_chain.iloc[
         (fitted_chain["strike"] - selected_strike).abs().argsort()[:1]
     ].iloc[0]
 
-    selected = SelectedOption(
-        strike=float(selected_row["strike"]),
+    selected = selected_option_from_row(selected_row, inputs["option_type"])
+
+    selected_delta = black_scholes_delta(
+        spot=spot,
+        strike=selected.strike,
+        dte=dte,
+        implied_volatility=selected.implied_volatility,
+        risk_free_rate=inputs["risk_free_rate"],
+        dividend_yield=inputs["dividend_yield"],
         option_type=inputs["option_type"],
-        mid=float(selected_row["mid"]),
-        bid=float(selected_row.get("bid", np.nan)),
-        ask=float(selected_row.get("ask", np.nan)),
-        implied_volatility=float(selected_row.get("impliedVolatility", np.nan)),
-        fitted_iv=(
-            float(selected_row["fitted_iv"])
-            if pd.notna(selected_row.get("fitted_iv", np.nan))
-            else None
-        ),
-        iv_residual=(
-            float(selected_row["iv_residual"])
-            if pd.notna(selected_row.get("iv_residual", np.nan))
-            else None
-        ),
-        volume=(
-            float(selected_row["volume"])
-            if pd.notna(selected_row.get("volume", np.nan))
-            else None
-        ),
-        open_interest=(
-            float(selected_row["openInterest"])
-            if pd.notna(selected_row.get("openInterest", np.nan))
-            else None
-        ),
+    )
+    selected_delta_notional = calculate_delta_adjusted_notional_per_contract(
+        selected_delta,
+        spot,
+    )
+
+    contracts = calculate_contracts_for_delta_hedge(
+        portfolio_notional=inputs["portfolio_notional"],
+        hedge_pct=inputs["hedge_pct"],
+        delta_adjusted_notional_per_contract=selected_delta_notional,
     )
 
     costs = calculate_cost_metrics(
         selected_mid=selected.mid,
-        contracts=inputs["contracts"],
+        contracts=contracts,
         portfolio_notional=inputs["portfolio_notional"],
         hedge_pct=inputs["hedge_pct"],
+        delta_adjusted_notional_per_contract=selected_delta_notional,
+        option_delta=selected_delta,
     )
 
     render_summary_metrics(
@@ -863,8 +1538,14 @@ def main() -> None:
         dte=dte,
         selected=selected,
         costs=costs,
-        contracts=inputs["contracts"],
+        contracts=contracts,
     )
+
+    if contracts == 0 and costs["amount_hedged"] > 0:
+        st.warning(
+            "Selected option delta-adjusted notional is N/A or zero, so contracts could "
+            "not be calculated from the hedge percentage target."
+        )
 
     if selected.iv_residual is not None:
         if selected.iv_residual < 0:
@@ -888,63 +1569,155 @@ def main() -> None:
         fig_iv = plot_iv_curve(
             fitted_chain,
             selected_strike=selected.strike,
+            spot=spot,
             cheap_threshold=inputs["cheap_threshold"],
         )
-        st.plotly_chart(fig_iv, use_container_width=True)
+        st.plotly_chart(fig_iv, width="stretch")
         render_mispricing_table(fitted_chain)
 
     with tab2:
-        sim = hedge_effectiveness_simulation(
+        option_chain_col, payoff_builder_col = st.columns([1.15, 1.0])
+
+        with option_chain_col:
+            st.subheader("Option Chain Selector")
+            hedge_selected_row = render_hedge_option_selector(
+                fitted_chain,
+                default_strike=selected.strike,
+            )
+
+        hedge_selected = selected_option_from_row(hedge_selected_row, inputs["option_type"])
+        hedge_delta = black_scholes_delta(
             spot=spot,
-            strike=selected.strike,
+            strike=hedge_selected.strike,
+            dte=dte,
+            implied_volatility=hedge_selected.implied_volatility,
+            risk_free_rate=inputs["risk_free_rate"],
+            dividend_yield=inputs["dividend_yield"],
             option_type=inputs["option_type"],
-            selected_mid=selected.mid,
-            contracts=inputs["contracts"],
-            portfolio_notional=inputs["portfolio_notional"],
-            hedge_pct_target=inputs["hedge_pct"],
         )
-        fig_hedge = plot_hedge_effectiveness(sim, option_type=inputs["option_type"])
-        st.plotly_chart(fig_hedge, use_container_width=True)
+        hedge_delta_notional = calculate_delta_adjusted_notional_per_contract(
+            hedge_delta,
+            spot,
+        )
+        hedge_contracts = calculate_contracts_for_delta_hedge(
+            portfolio_notional=inputs["portfolio_notional"],
+            hedge_pct=inputs["hedge_pct"],
+            delta_adjusted_notional_per_contract=hedge_delta_notional,
+        )
+        diag1, diag2, diag3 = st.columns(3)
+        diag1.metric("Selected option delta", format_optional_number(hedge_delta, ".3f"))
+        diag2.metric(
+            "Delta-adjusted notional / contract",
+            (
+                f"${format_optional_number(hedge_delta_notional, ',.0f')}"
+                if hedge_delta_notional is not None and np.isfinite(hedge_delta_notional)
+                else "N/A"
+            ),
+        )
+        diag3.metric("Hedge contracts for chart", f"{hedge_contracts:,}")
+        if hedge_contracts == 0 and inputs["hedge_pct"] > 0:
+            st.warning(
+                "Selected option delta-adjusted notional is N/A or zero, so contracts "
+                "could not be calculated from the hedge percentage target. "
+                "The hedge effectiveness chart is N/A until a valid delta and contract count are available."
+            )
+
+        with payoff_builder_col:
+            st.subheader("Multi-Leg Payoff Builder")
+            payoff_legs = render_payoff_legs_editor(
+                hedge_selected,
+                hedge_contracts,
+                expiry,
+            )
+            if payoff_legs.empty:
+                st.warning("No valid payoff legs selected. Payoff chart is N/A.")
+            else:
+                total_payoff_premium = calculate_multileg_total_premium(payoff_legs)
+                premium_label = (
+                    "Net premium outlay"
+                    if total_payoff_premium >= 0
+                    else "Net premium credit"
+                )
+                st.metric(premium_label, f"${abs(total_payoff_premium):,.0f}")
+
+        if hedge_contracts > 0:
+            sim = hedge_effectiveness_simulation(
+                spot=spot,
+                strike=hedge_selected.strike,
+                option_type=inputs["option_type"],
+                selected_mid=hedge_selected.mid,
+                contracts=hedge_contracts,
+                portfolio_notional=inputs["portfolio_notional"],
+                hedge_pct_target=inputs["hedge_pct"],
+            )
+            fig_hedge = plot_hedge_effectiveness(
+                sim,
+                option_type=inputs["option_type"],
+                hedge_pct_target=inputs["hedge_pct"],
+                target_marker_moves=np.arange(-0.20, 0.201, 0.05),
+                selected_target_move=inputs["target_marker_move_pct"],
+            )
+            st.plotly_chart(fig_hedge, width="stretch")
+        else:
+            sim = pd.DataFrame()
+
+        if not payoff_legs.empty:
+            payoff = calculate_multileg_payoff(payoff_legs, spot)
+            fig_payoff = plot_multileg_payoff(payoff)
+            st.plotly_chart(fig_payoff, width="stretch")
 
         st.subheader("Hedge Simulation Data")
-        st.dataframe(
-            sim,
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "underlying_move_pct": st.column_config.NumberColumn(
-                    "Underlying move", format="%.1%%"
-                ),
-                "terminal_price": st.column_config.NumberColumn(
-                    "Terminal price", format="%.2f"
-                ),
-                "gross_payoff_total": st.column_config.NumberColumn(
-                    "Gross payoff", format="$%.0f"
-                ),
-                "net_payoff_total": st.column_config.NumberColumn(
-                    "Net payoff", format="$%.0f"
-                ),
-                "gross_payoff_pct_notional": st.column_config.NumberColumn(
-                    "Gross payoff / notional", format="%.2%%"
-                ),
-                "net_payoff_pct_notional": st.column_config.NumberColumn(
-                    "Net payoff / notional", format="%.2%%"
-                ),
-                "effective_hedge_pct_gross": st.column_config.NumberColumn(
-                    "Effective hedge % gross", format="%.1%%"
-                ),
-                "effective_hedge_pct_net": st.column_config.NumberColumn(
-                    "Effective hedge % net", format="%.1%%"
-                ),
-                "target_hedged_amount": st.column_config.NumberColumn(
-                    "Target hedged amount", format="$%.0f"
-                ),
-            },
-        )
+        if sim.empty:
+            st.warning("Hedge simulation data is N/A because hedge contracts are 0.")
+        else:
+            sim_display = sim.copy()
+            pct_display_cols = [
+                "underlying_move_pct",
+                "gross_payoff_pct_notional",
+                "net_payoff_pct_notional",
+                "effective_hedge_pct_gross",
+                "effective_hedge_pct_net",
+            ]
+            sim_display[pct_display_cols] = sim_display[pct_display_cols] * 100.0
+
+            st.dataframe(
+                sim_display,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "underlying_move_pct": st.column_config.NumberColumn(
+                        "Underlying move", format="%.1f%%"
+                    ),
+                    "terminal_price": st.column_config.NumberColumn(
+                        "Terminal price", format="%.2f"
+                    ),
+                    "gross_payoff_total": st.column_config.NumberColumn(
+                        "Gross payoff", format="$%.0f"
+                    ),
+                    "net_payoff_total": st.column_config.NumberColumn(
+                        "Net payoff", format="$%.0f"
+                    ),
+                    "gross_payoff_pct_notional": st.column_config.NumberColumn(
+                        "Gross payoff / notional", format="%.2f%%"
+                    ),
+                    "net_payoff_pct_notional": st.column_config.NumberColumn(
+                        "Net payoff / notional", format="%.2f%%"
+                    ),
+                    "effective_hedge_pct_gross": st.column_config.NumberColumn(
+                        "Effective hedge % gross", format="%.1f%%"
+                    ),
+                    "effective_hedge_pct_net": st.column_config.NumberColumn(
+                        "Effective hedge % net", format="%.1f%%"
+                    ),
+                    "target_hedged_amount": st.column_config.NumberColumn(
+                        "Target hedged amount", format="$%.0f"
+                    ),
+                },
+            )
 
     with tab3:
         st.subheader("Cleaned Option Chain")
-        st.dataframe(fitted_chain, use_container_width=True, hide_index=True)
+        st.dataframe(fitted_chain, width="stretch", hide_index=True)
 
         csv = fitted_chain.to_csv(index=False).encode("utf-8")
         st.download_button(
@@ -958,6 +1731,9 @@ def main() -> None:
         st.markdown(
             f"""
             - **Mid price** = `(bid + ask) / 2` when bid and ask are positive.
+            - **Option delta** is estimated with Black-Scholes using Yahoo IV, DTE, risk-free rate, and dividend yield.
+            - **Delta-adjusted notional per contract** = `abs(delta) * spot * {CONTRACT_MULTIPLIER}`.
+            - **Number of contracts** = rounded up from `amount hedged / delta-adjusted notional per contract`.
             - **Total premium** = `mid price × {CONTRACT_MULTIPLIER} × number of contracts`.
             - **Cost in bps** = `total premium / portfolio notional × 10,000`.
             - **Amount hedged** = `portfolio notional × hedge percentage target`.
@@ -966,8 +1742,8 @@ def main() -> None:
               which may indicate cheaper volatility versus nearby strikes.
             - Hedge effectiveness uses expiry payoff and does not model path dependency, early exercise,
               changing volatility, changing rates, dividends, slippage, or transaction costs.
-            - Risk-free rate and dividend yield are included as dashboard inputs for future model extensions;
-              Yahoo's supplied IV is used directly in this version.
+            - Risk-free rate and dividend yield are used in the Black-Scholes delta estimate;
+              Yahoo's supplied IV is used directly.
             """
         )
 
